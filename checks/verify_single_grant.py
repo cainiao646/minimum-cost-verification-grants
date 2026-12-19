@@ -38,8 +38,19 @@ def oracle(data, d):
     us, vs = sorted(set(left)), sorted(set(right))
     candidates = data.get("candidates", set(product(us, vs)))
     initial = data.get("trusted", ())
-    billed = sum(1 << (i * m + j) for i, j in {(i, j) for i, j, _ in initial})
     cells = list(product(left, right))
+    mode = data.get("credit_mode")
+    if mode is None:
+        mode = "class-pair" if data.get("class_credit") else "exact-record"
+    credits = data.get("credit_cells")
+    if credits is None:
+        credits = {(i, j) for i, j, _ in initial}
+    if mode == "none":
+        credits = set()
+    elif mode == "class-pair":
+        pairs = {(left[i], right[j]) for i, j in credits}
+        credits = {divmod(index, m) for index, pair in enumerate(cells) if pair in pairs}
+    credited = sum(1 << (i * m + j) for i, j in set(credits))
     worlds = [set(), set()]
     for values in product([None] + vs, repeat=len(us)):
         edges = {(u, v) for u, v in zip(us, values) if v is not None}
@@ -56,14 +67,14 @@ def oracle(data, d):
         return {w & scope for w in worlds[0]}.isdisjoint(w & scope for w in worlds[1])
 
     def price(scope):
-        return (scope & ~billed).bit_count()
+        return (scope & ~credited).bit_count()
 
     # Once we know which grants suffice, a mask can only remove possibilities.
     possible = sorted((g for g in masks(n, m) if sufficient(g)), key=price)
 
-    def compare(removed=()):
+    def compare(removed=(), budget=None):
         block = sum(1 << i for i in removed)
-        result = plan(**data, d=d, blocked=[divmod(i, m) for i in removed])
+        result = plan(**data, d=d, blocked=[divmod(i, m) for i in removed], budget=budget)
         if not all(worlds):
             expected = "Yes" if worlds[1] else "No" if worlds[0] else "Conflict"
             assert result.status == expected
@@ -72,6 +83,8 @@ def oracle(data, d):
         best = next((g for g in possible if sufficient(g & ~block)), None)
         if best is None:
             assert result.status == "Unavailable" and result.cost is None
+        elif budget is not None and price(best) > budget:
+            assert result.status == "OverBudget" and result.cost == price(best)
         else:
             scope = sum(1 << (m * i + j) for i in result.rows for j in result.columns)
             assert result.status == "Grant" and sufficient(scope & ~block)
@@ -109,6 +122,55 @@ def check_small_graphs():
     print("All 256 labeled 2 x 2 graphs, two thresholds, five allowances, full and masked: OK")
 
 
+def check_credit_modes():
+    unknown = dict(left=[0], right=[2], k=1, preliminary=[], credit_cells=[(0, 0)])
+    compare = oracle(unknown, 0)
+    result = compare(budget=0)
+    assert (result.status, result.cost) == ("Grant", 0)
+    assert compare((0,)).status == "Unavailable"
+    try:
+        plan(**dict(unknown, credit_cells=[(0, 1)]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for invalid credit cell")
+
+    case = dict(left=[0, 1], right=[2, 3], k=1, trusted=[(0, 0, False)], preliminary=[])
+    assert oracle(case, 0)(budget=3).cost == 3
+    for options in (dict(credit_mode="none"), dict(credit_cells=[])):
+        result = oracle(dict(case, **options), 0)(budget=3)
+        assert (result.status, result.cost) == ("OverBudget", 4)
+
+    # One identity has two physical copies. Enumerate credit sets that include
+    # trusted crossings, unknown crossings, and mixtures of the two.
+    cells = tuple(product(range(3), range(2)))
+    credit_sets = [None] + [tuple(cell for index, cell in enumerate(cells) if bits >> index & 1)
+                            for bits in range(1 << len(cells))]
+    masks_to_check = ((), (0,), (2,), (0, 3), (0, 2), (1, 3, 5))
+    for answer, k, credits in product((False, True), (1, 2), credit_sets):
+        case = dict(left=[0, 0, 1], right=[2, 3], k=k, trusted=[(2, 0, answer)],
+                    preliminary=[], credit_cells=credits)
+        for mode in ("none", "exact-record", "class-pair"):
+            compare = oracle(dict(case, credit_mode=mode), 0)
+            for removed in masks_to_check:
+                compare(removed)
+        for removed in masks_to_check:
+            blocked = [divmod(index, 2) for index in removed]
+            assert plan(**case, blocked=blocked) == plan(**case, blocked=blocked,
+                                                         credit_mode="exact-record")
+            assert plan(**case, blocked=blocked, class_credit=True) == plan(
+                **case, blocked=blocked, credit_mode="class-pair")
+
+    for mode in ("none", "exact-record", "invalid"):
+        try:
+            plan(**case, class_credit=True, credit_mode=mode)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for class_credit=True and {mode=}")
+    print("All subsets of six physical credits, default credits, and legacy modes with masks: OK")
+
+
 def check_frames():
     frames = json.loads((DATA / "kisti.json").read_text(encoding="utf-8"))
     tasks = {int(key): prepare(frame) for key, frame in frames.items()}
@@ -141,4 +203,5 @@ if __name__ == "__main__":
         raise SystemExit("Enable Python assertions.")
     check_boundaries()
     check_small_graphs()
+    check_credit_modes()
     check_frames()

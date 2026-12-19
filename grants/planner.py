@@ -94,15 +94,20 @@ def _partial(left, right, required, credits, blocked):
 
 def plan(left, right, *, k: int, d: int = 0, trusted=(), preliminary=(),
          candidates=None, blocked=(), budget: int | None = None,
-         class_credit: bool = False) -> Plan:
+         class_credit: bool = False, credit_cells=None,
+         credit_mode: str | None = None) -> Plan:
     """Return a minimum-cost single grant or a terminal status.
 
     left, right: sequences of integer identity-class labels, one per record.
-    trusted: triples (row index, column index, bool); each cell is credited.
+    trusted: triples (row index, column index, bool) that constrain the matching.
     preliminary: triples (left class, right class, bool), at most one per pair.
     candidates: optional iterable of possible class pairs, default all.
     blocked: physical cells unable to return a new reply. They still incur cost.
-    class_credit: extend credit to every copy of each trusted identity pair.
+    credit_cells: positions previously checked, independent of trusted replies.
+        None uses the positions in trusted. An empty iterable supplies no credits.
+    credit_mode: "none", "exact-record", or "class-pair". A class-pair
+        credit applies to every physical copy of the credited identity pair.
+    class_credit: legacy way to select "class-pair" when credit_mode is omitted.
     """
     left, right = tuple(left), tuple(right)
     if any(type(v) is not int for v in left + right):
@@ -111,6 +116,12 @@ def plan(left, right, *, k: int, d: int = 0, trusted=(), preliminary=(),
         raise ValueError("Use positive integer k and nonnegative integer d")
     if budget is not None and (type(budget) is not int or budget < 0):
         raise ValueError("Use a nonnegative integer budget or None")
+    if credit_mode is None:
+        credit_mode = "class-pair" if class_credit else "exact-record"
+    elif credit_mode not in ("none", "exact-record", "class-pair"):
+        raise ValueError('credit_mode must be "none", "exact-record", or "class-pair"')
+    elif class_credit and credit_mode != "class-pair":
+        raise ValueError('class_credit=True requires credit_mode="class-pair"')
     us, vs = set(left), set(right)
 
     def validate(u, v):
@@ -128,12 +139,20 @@ def plan(left, right, *, k: int, d: int = 0, trusted=(), preliminary=(),
     blocked = {(i, j) for i, j in blocked}
     for cell in blocked:
         pair(*cell)
-    positive, negative, credits = set(), set(), set()
+    positive, negative, trusted_cells = set(), set(), set()
     for i, j, answer in trusted:
         if type(answer) is not bool:
             raise ValueError("Trusted replies must be Boolean")
         (positive if answer else negative).add(pair(i, j))
-        credits.add((i, j))
+        trusted_cells.add((i, j))
+    credits = trusted_cells
+    if credit_cells is not None:
+        credits = set()
+        for i, j in credit_cells:
+            pair(i, j)
+            credits.add((i, j))
+    if credit_mode == "none":
+        credits = set()
     weights = {}
     for u, v, answer in preliminary:
         validate(u, v)
@@ -156,14 +175,20 @@ def plan(left, right, *, k: int, d: int = 0, trusted=(), preliminary=(),
 
     h = d - state.z_k
     rows, cols = _groups(left, state.left), _groups(right, state.right)
-    if class_credit:
-        credits = {(i, j) for u, v in positive | negative
-                   for i in rows.get(u, ()) for j in cols.get(v, ())}
+    credited_pairs = {pair(*cell) for cell in credits} if credit_mode == "class-pair" else set()
     if blocked:
         for u, v in sorted(state.required):
             if all(cell in blocked for cell in product(rows[u], cols[v])):
                 return Plan("Unavailable", margin=h, missing=(u, v))
+        if credit_mode == "class-pair":
+            credits = {(i, j) for u, v in credited_pairs
+                       for i in rows.get(u, ()) for j in cols.get(v, ())}
         cost, chosen_i, chosen_j = _partial(rows, cols, state.required, credits, blocked)
+    elif credit_mode == "class-pair" or not credits:
+        chosen_i = tuple(sorted(group[0] for group in rows.values()))
+        chosen_j = tuple(sorted(group[0] for group in cols.values()))
+        active_credits = sum(u in rows and v in cols for u, v in credited_pairs)
+        cost = len(chosen_i) * len(chosen_j) - active_credits
     else:
         cost, chosen_i, chosen_j = _representatives(rows, cols, credits)
     if budget is not None and cost > budget:
